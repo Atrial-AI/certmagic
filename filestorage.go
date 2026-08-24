@@ -358,7 +358,10 @@ func keepLockfileFresh(filename string) {
 			defaultLogger.Sugar().Infof("lock maintenance ended, lockfile gone (lockfile: %s)", filename)
 			return
 		}
-		defaultLogger.Sugar().Debugf("lock refreshed (lockfile: %s)", filename)
+		// Infof rather than Debugf while this is under test; DEBUG is not
+		// reliably enabled in the deployment and the absence of this line is
+		// the signal we need. Lower to Debugf before upstreaming.
+		defaultLogger.Sugar().Infof("lock refreshed (lockfile: %s)", filename)
 	}
 }
 
@@ -413,26 +416,64 @@ func updateLockfileFreshness(filename string) (bool, error) {
 func atomicallyCreateFile(filename string, writeLockInfo bool) error {
 	// no need to check this error, we only really care about the file creation error
 	_ = os.MkdirAll(filepath.Dir(filename), 0700)
-	f, err := os.OpenFile(filename, os.O_CREATE|os.O_WRONLY|os.O_EXCL, 0644)
+
+	if !writeLockInfo {
+		f, err := os.OpenFile(filename, os.O_CREATE|os.O_WRONLY|os.O_EXCL, 0644)
+		if err != nil {
+			return err
+		}
+		return f.Close()
+	}
+
+	// A lockfile needs two properties at once: exclusive creation, and content
+	// that is immediately visible to readers on OTHER hosts. Creating with
+	// O_EXCL and then writing in place gives the first but not the second: on a
+	// network file system an in-place write is not reliably observable by a
+	// remote reader, so a freshly created lock is read as empty (driving
+	// obtainLock through its emptyCount retries into a forced takeover) or as
+	// stale content from a previous file at the same path -- which presents as
+	// "lock is stale (created == last update)" against a lock that was in fact
+	// created moments ago, and therefore as duplicate certificate issuance.
+	//
+	// link(2) provides both properties in a single operation: the content is
+	// fully written and synced before the name exists, and link fails with
+	// EEXIST if the name is already taken. os.IsExist recognises the resulting
+	// *LinkError, so obtainLock's "lock file already exists" path is unchanged.
+	now := time.Now()
+	meta := lockMeta{
+		Created: now,
+		Updated: now,
+	}
+	enc, err := json.Marshal(meta)
 	if err != nil {
 		return err
 	}
-	defer f.Close()
-	if writeLockInfo {
-		now := time.Now()
-		meta := lockMeta{
-			Created: now,
-			Updated: now,
-		}
-		if err := json.NewEncoder(f).Encode(meta); err != nil {
-			return err
-		}
-		// see https://github.com/caddyserver/caddy/issues/3954
-		if err := f.Sync(); err != nil {
-			return err
-		}
+	enc = append(enc, '\n')
+
+	tmp, err := os.CreateTemp(filepath.Dir(filename), ".lockmeta-*")
+	if err != nil {
+		return err
 	}
-	return nil
+	tmpName := tmp.Name()
+	defer os.Remove(tmpName) // no-op once linked; cleans up on any failure
+	if _, err := tmp.Write(enc); err != nil {
+		tmp.Close()
+		return err
+	}
+	if err := tmp.Chmod(0644); err != nil {
+		tmp.Close()
+		return err
+	}
+	// see https://github.com/caddyserver/caddy/issues/3954
+	if err := tmp.Sync(); err != nil {
+		tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+
+	return os.Link(tmpName, filename)
 }
 
 // homeDir returns the best guess of the current user's home
