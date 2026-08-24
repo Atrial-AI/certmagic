@@ -352,8 +352,13 @@ func keepLockfileFresh(filename string) {
 			return
 		}
 		if done {
+			// Previously a silent return. A lock going stale while its holder
+			// believed it still owned it is indistinguishable, from the logs,
+			// from a holder that never refreshed at all -- so say which it was.
+			defaultLogger.Sugar().Infof("lock maintenance ended, lockfile gone (lockfile: %s)", filename)
 			return
 		}
+		defaultLogger.Sugar().Debugf("lock refreshed (lockfile: %s)", filename)
 	}
 }
 
@@ -361,17 +366,10 @@ func keepLockfileFresh(filename string) {
 // with the current timestamp. It returns true if the parent
 // loop can terminate (i.e. no more need to update the lock).
 func updateLockfileFreshness(filename string) (bool, error) {
-	f, err := os.OpenFile(filename, os.O_RDWR, 0644)
+	metaBytes, err := os.ReadFile(filename)
 	if os.IsNotExist(err) {
 		return true, nil // lock released
 	}
-	if err != nil {
-		return true, err
-	}
-	defer f.Close()
-
-	// read contents
-	metaBytes, err := io.ReadAll(io.LimitReader(f, 2048))
 	if err != nil {
 		return true, err
 	}
@@ -382,25 +380,32 @@ func updateLockfileFreshness(filename string) (bool, error) {
 		return true, err
 	}
 
-	// truncate file and reset I/O offset to beginning
-	if err := f.Truncate(0); err != nil {
-		return true, err
-	}
-	if _, err := f.Seek(0, io.SeekStart); err != nil {
-		return true, err
-	}
-
-	// write updated timestamp
 	meta.Updated = time.Now()
-	if err = json.NewEncoder(f).Encode(meta); err != nil {
+
+	// Write the updated timestamp atomically so that a concurrent reader can
+	// never observe a truncated lockfile. The previous implementation
+	// truncated and rewrote in place, leaving the file at zero bytes for a
+	// moment on every refresh; on a network filesystem that window is wide
+	// enough to be hit routinely by the waiters polling this file once per
+	// second. A torn read there fails to unmarshal, which terminates lock
+	// maintenance for good, so the lock goes stale after
+	// 2*lockFreshnessInterval and another instance takes it over -- causing
+	// duplicate certificate issuance.
+	//
+	// atomicfile writes to a temporary sibling, syncs, and renames over the
+	// target; it is the same helper Store() already uses. This also subsumes
+	// the explicit Sync() that guarded against file systems (notably AWS EFS)
+	// leaving the file empty on close; see
+	// https://github.com/caddyserver/caddy/issues/3954
+	fp, err := atomicfile.New(filename, 0o644)
+	if err != nil {
 		return false, err
 	}
-
-	// sync to device; we suspect that sometimes file systems
-	// (particularly AWS EFS) don't do this on their own,
-	// leaving the file empty when we close it; see
-	// https://github.com/caddyserver/caddy/issues/3954
-	return false, f.Sync()
+	if err := json.NewEncoder(fp).Encode(meta); err != nil {
+		fp.Cancel()
+		return false, err
+	}
+	return false, fp.Close() // Close() syncs and renames
 }
 
 // atomicallyCreateFile atomically creates the file
